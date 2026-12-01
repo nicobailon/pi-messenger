@@ -59,7 +59,8 @@ export function parseJsonlLine(line: string): PiEvent | null {
   }
 }
 
-export function updateProgress(progress: AgentProgress, event: PiEvent, startTime: number): void {
+/** Returns whether visible progress (other than elapsed time) changed. */
+export function updateProgress(progress: AgentProgress, event: PiEvent, startTime: number): boolean {
   progress.durationMs = Date.now() - startTime;
 
   switch (event.type) {
@@ -68,7 +69,7 @@ export function updateProgress(progress: AgentProgress, event: PiEvent, startTim
       progress.currentTool = event.toolName;
       progress.currentToolArgs = extractArgsPreview(event.args);
       progress.currentToolStartMs = Date.now();
-      break;
+      return true;
 
     case "tool_execution_end":
       progress.toolCallCount++;
@@ -83,16 +84,22 @@ export function updateProgress(progress: AgentProgress, event: PiEvent, startTim
       progress.currentTool = undefined;
       progress.currentToolArgs = undefined;
       progress.currentToolStartMs = undefined;
-      break;
+      return true;
 
-    case "message_end":
+    case "message_end": {
+      const previousTokens = progress.tokens;
+      const previousError = progress.error;
       if (event.message?.usage) {
         progress.tokens += (event.message.usage.input ?? 0) + (event.message.usage.output ?? 0);
       }
       if (event.message?.errorMessage) {
         progress.error = event.message.errorMessage;
       }
-      break;
+      return progress.tokens !== previousTokens || progress.error !== previousError;
+    }
+
+    default:
+      return false;
   }
 }
 

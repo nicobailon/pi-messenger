@@ -97,6 +97,58 @@ describe("lobby workers", () => {
     );
   });
 
+  it("checks the token budget only at message boundaries and batches live progress", async () => {
+    const { loadCrewConfig } = await import("../../crew/utils/config.ts");
+    const worker = lobby.spawnLobbyWorker("/test/cwd")!;
+    const data = vi.mocked(worker.proc.stdout!.on).mock.calls.find(([event]) => event === "data")![1];
+    vi.mocked(loadCrewConfig).mockClear();
+    vi.mocked(liveProgress.updateLiveWorker).mockClear();
+
+    data('{"type":"message_update"}\n'.repeat(1_000));
+    const deltaCalls = {
+      configReads: vi.mocked(loadCrewConfig).mock.calls.length,
+      publications: vi.mocked(liveProgress.updateLiveWorker).mock.calls.length,
+    };
+
+    const budget = lobby.LOBBY_TOKEN_BUDGETS.chatty;
+    const events = [
+      { type: "tool_execution_start", toolName: "read" },
+      { type: "tool_execution_end" },
+      { type: "message_end", message: { role: "assistant", usage: { input: budget, output: 1 } } },
+    ];
+    data(events.map(event => JSON.stringify(event) + "\n").join(""));
+    lobby.shutdownLobbyWorkers(worker.cwd);
+
+    expect(deltaCalls).toEqual({ configReads: 0, publications: 0 });
+    expect(loadCrewConfig).toHaveBeenCalledTimes(1);
+    expect(worker.proc.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(liveProgress.updateLiveWorker).toHaveBeenCalledTimes(1);
+    expect(liveProgress.updateLiveWorker).toHaveBeenCalledWith(
+      worker.cwd, worker.taskId,
+      expect.objectContaining({ progress: expect.objectContaining({ tokens: budget + 1, toolCallCount: 1 }) }),
+    );
+  });
+
+  it("publishes an assigned task on the next chunk without waiting for a tool or message end", () => {
+    const cwd = createTestCwd();
+    const worker = lobby.spawnLobbyWorker(cwd)!;
+    const data = vi.mocked(worker.proc.stdout!.on).mock.calls.find(([event]) => event === "data")![1];
+
+    try {
+      expect(lobby.assignTaskToLobbyWorker(worker, "task-1", "Do work", path.join(cwd, "inbox"))).toBe(true);
+      expect(liveProgress.removeLiveWorker).toHaveBeenCalledWith(cwd, worker.taskId);
+      vi.mocked(liveProgress.updateLiveWorker).mockClear();
+
+      data('{"type":"message_update"}\n'.repeat(100));
+      data('{"type":"message_update"}\n'.repeat(100));
+      expect(liveProgress.updateLiveWorker).toHaveBeenCalledTimes(1);
+      expect(liveProgress.updateLiveWorker).toHaveBeenCalledWith(cwd, "task-1", expect.objectContaining({ taskId: "task-1" }));
+    } finally {
+      lobby.shutdownLobbyWorkers(cwd);
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("returns null if no crew-worker agent is discovered", async () => {
     const discover = await import("../../crew/utils/discover.ts");
     vi.mocked(discover.discoverCrewAgents).mockReturnValueOnce([]);

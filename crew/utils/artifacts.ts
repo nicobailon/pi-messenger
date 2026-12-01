@@ -60,3 +60,37 @@ export function appendJsonl(filePath: string, line: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.appendFileSync(filePath, `${line}\n`);
 }
+
+/** Append complete batches synchronously; open only on the first nonempty batch. */
+export function createJsonlAppender(filePath: string) {
+  let fd: number | undefined;
+  let closed = false;
+
+  function close(): void {
+    closed = true;
+    if (fd === undefined) return;
+    const openFd = fd;
+    fd = undefined;
+    try { fs.closeSync(openFd); } catch {}
+  }
+
+  return {
+    append(lines: readonly string[]): boolean {
+      if (closed) return false;
+      if (lines.length === 0) return true;
+      try {
+        if (fd === undefined) {
+          fs.mkdirSync(path.dirname(filePath), { recursive: true });
+          fd = fs.openSync(filePath, "a");
+        }
+        // Node handles short writes without reopening or closing the supplied fd.
+        fs.writeFileSync(fd, `${lines.join("\n")}\n`, "utf-8");
+        return true;
+      } catch {
+        close();
+        return false;
+      }
+    },
+    close,
+  };
+}

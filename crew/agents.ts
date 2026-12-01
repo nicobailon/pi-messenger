@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { discoverCrewAgents, type CrewAgentConfig } from "./utils/discover.ts";
 import { truncateOutput } from "./utils/truncate.ts";
@@ -19,14 +20,13 @@ import {
   getAssistantText,
   compactEventForArtifact,
   getTerminalProviderError,
-  type PiEvent,
 } from "./utils/progress.ts";
 import {
   getArtifactPaths,
   ensureArtifactsDir,
   writeArtifact,
   writeMetadata,
-  appendJsonl
+  createJsonlAppender,
 } from "./utils/artifacts.ts";
 import { loadCrewConfig, getTruncationForRole, type CrewConfig } from "./utils/config.ts";
 import { removeLiveWorker, updateLiveWorker } from "./live-progress.ts";
@@ -292,53 +292,63 @@ async function runAgent(
     let gracefulShutdownRequested = false;
     let discoveredWorkerName: string | null = null;
 
+    let jsonlAppender = artifactPaths && createJsonlAppender(artifactPaths.jsonlPath);
+    const decoder = new StringDecoder("utf8");
     let jsonlBuffer = "";
     let fullOutput = "";
     let terminalProviderError: string | null = null;
 
-    proc.stdout?.on("data", (data) => {
+    function publishProgress(): void {
+      if (!task.taskId) return;
+      updateLiveWorker(cwd, task.taskId, {
+        taskId: task.taskId,
+        agent: task.agent,
+        name: workerName,
+        progress: { ...progress, recentTools: progress.recentTools.map(tool => ({ ...tool })) },
+        startedAt: startTime,
+      });
+    }
+
+    proc.stdout?.on("data", (data: Buffer | string) => {
+      const artifactLines: string[] | undefined = jsonlAppender ? [] : undefined;
+      let progressChanged = false;
       try {
-        jsonlBuffer += data.toString();
+        jsonlBuffer += typeof data === "string" ? data : decoder.write(data);
         const lines = jsonlBuffer.split("\n");
         jsonlBuffer = lines.pop() ?? "";
 
         for (const line of lines) {
           const event = parseJsonlLine(line);
-          if (event) {
-            updateProgress(progress, event, startTime);
-            const assistantText = getAssistantText(event);
-            if (assistantText) fullOutput = assistantText;
-            if (artifactPaths) {
-              try { appendJsonl(artifactPaths.jsonlPath, JSON.stringify(compactEventForArtifact(event))); }
-              catch { artifactPaths = undefined; }
-            }
-            const providerError = getTerminalProviderError(event);
-            if (providerError && !terminalProviderError) {
-              terminalProviderError = providerError;
-              progress.error = providerError;
-              proc.kill("SIGTERM");
-            }
-            if (task.taskId) {
-              updateLiveWorker(cwd, task.taskId, {
-                taskId: task.taskId,
-                agent: task.agent,
-                name: workerName,
-                progress: {
-                  ...progress,
-                  recentTools: progress.recentTools.map(tool => ({ ...tool })),
-                },
-                startedAt: startTime,
-              });
-            }
+          if (!event) continue;
+
+          if (updateProgress(progress, event, startTime)) progressChanged = true;
+          const assistantText = getAssistantText(event);
+          if (assistantText) fullOutput = assistantText;
+          artifactLines?.push(JSON.stringify(compactEventForArtifact(event)));
+          const providerError = getTerminalProviderError(event);
+          if (providerError && !terminalProviderError) {
+            terminalProviderError = providerError;
+            progress.error = providerError;
+            progressChanged = true;
+            proc.kill("SIGTERM");
           }
         }
       } catch {}
+
+      if (artifactLines && jsonlAppender && !jsonlAppender.append(artifactLines)) {
+        jsonlAppender = undefined;
+        artifactPaths = undefined;
+      }
+      if (progressChanged) {
+        try { publishProgress(); } catch {}
+      }
     });
 
     let stderr = "";
     proc.stderr?.on("data", (data) => { stderr += data.toString(); });
 
     proc.on("close", (code) => {
+      jsonlAppender?.close();
       if (task.taskId) {
         removeLiveWorker(cwd, task.taskId);
         unregisterWorker(cwd, task.taskId);
@@ -395,6 +405,9 @@ async function runAgent(
         } catch {}
       }
     });
+
+    // Publish the worker before any stdout, including workers that only stream text.
+    try { publishProgress(); } catch {}
 
     // Handle abort signal
     if (options.signal) {

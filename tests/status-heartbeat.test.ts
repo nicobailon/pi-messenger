@@ -71,6 +71,16 @@ async function loadExtension() {
   return pi;
 }
 
+function workerInfo(tokens = 0) {
+  return {
+    taskId: "task-1",
+    agent: "crew-worker",
+    name: "TestWorker",
+    startedAt: Date.now(),
+    progress: { agent: "crew-worker", status: "running" as const, recentTools: [], toolCallCount: 0, tokens, durationMs: 0 },
+  };
+}
+
 describe("status heartbeat", () => {
   const tempHomes: string[] = [];
   const tempCwds: string[] = [];
@@ -85,6 +95,7 @@ describe("status heartbeat", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllEnvs();
     for (const cwd of tempCwds) {
@@ -176,6 +187,103 @@ describe("status heartbeat", () => {
 
     await expect(pi.handlers.get("session_shutdown")?.[0]?.({}, staleCtx)).resolves.toBeUndefined();
     expect(fs.readdirSync(registryDir)).toHaveLength(0);
+  });
+
+  async function startRegisteredSession(autoOverlay = false) {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-messenger-cwd-"));
+    tempCwds.push(cwd);
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".pi", "pi-messenger.json"), JSON.stringify({ autoRegister: true, autoOverlay, stuckNotify: true }));
+    const registry = path.join(process.env.PI_MESSENGER_DIR!, "registry");
+    fs.mkdirSync(registry, { recursive: true });
+    fs.writeFileSync(path.join(registry, "Peer.json"), JSON.stringify({
+      name: "Peer", cwd, pid: process.pid, startedAt: new Date().toISOString(),
+    }));
+
+    const pi = await loadExtension();
+    const ctx = createEventContext(cwd, () => true);
+    ctx.ui.custom.mockResolvedValue(undefined);
+    await pi.handlers.get("session_start")?.[0]({}, ctx);
+    return { cwd, ctx, shutdown: () => pi.handlers.get("session_shutdown")?.[0]({}, ctx) };
+  }
+
+  it.each([false, true])("skips repeated status renders and task reads for the same worker (autonomous: %s)", async (autonomous) => {
+    const { cwd, ctx, shutdown } = await startRegisteredSession();
+    const crewStore = await import("../crew/store.ts");
+    const { startAutonomous } = await import("../crew/state.ts");
+    const { updateLiveWorker, removeLiveWorker } = await import("../crew/live-progress.ts");
+    if (autonomous) {
+      crewStore.createPlan(cwd, "PRD.md");
+      startAutonomous(cwd, 2); // Leaves the auto-overlay pending flag set, but the overlay is disabled.
+    }
+    const taskReads = vi.spyOn(crewStore, "getTasks");
+    ctx.ui.setStatus.mockClear();
+    try {
+      updateLiveWorker(cwd, "task-1", workerInfo());
+      if (autonomous) {
+        expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("messenger", expect.stringContaining("🔨1"));
+      }
+      const rendersWithOneWorker = ctx.ui.setStatus.mock.calls.length;
+      const readsWithOneWorker = taskReads.mock.calls.length;
+      expect(readsWithOneWorker).toBeGreaterThan(0);
+      for (let i = 0; i < 1_000; i++) updateLiveWorker(cwd, "task-1", workerInfo(i));
+      expect({ renders: ctx.ui.setStatus.mock.calls.length, taskReads: taskReads.mock.calls.length })
+        .toEqual({ renders: rendersWithOneWorker, taskReads: readsWithOneWorker });
+
+      removeLiveWorker(cwd, "task-1");
+      expect(ctx.ui.setStatus).toHaveBeenCalledTimes(2);
+      expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("messenger", expect.not.stringContaining("🔨"));
+    } finally {
+      await shutdown();
+    }
+  });
+
+  it("opens a pending autonomous overlay on a live update even when the worker count is unchanged", async () => {
+    const { cwd, ctx, shutdown } = await startRegisteredSession(true);
+    const { updateLiveWorker, removeLiveWorker } = await import("../crew/live-progress.ts");
+    const { startAutonomous } = await import("../crew/state.ts");
+    const crewStore = await import("../crew/store.ts");
+
+    try {
+      crewStore.createPlan(cwd, "PRD.md");
+      updateLiveWorker(cwd, "task-1", workerInfo());
+      startAutonomous(cwd, 2);
+      updateLiveWorker(cwd, "task-1", workerInfo(1));
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
+      await Promise.resolve(); // Let the mocked overlay close before issuing another update.
+      updateLiveWorker(cwd, "task-1", workerInfo(2));
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
+      removeLiveWorker(cwd, "task-1");
+    } finally {
+      await shutdown();
+    }
+  });
+
+  it("stops reading a stale cwd from live updates and unsubscribes on shutdown", async () => {
+    const live = await import("../crew/live-progress.ts");
+    const onChange = live.onLiveWorkersChanged;
+    const unsubscribe = vi.fn();
+    vi.spyOn(live, "onLiveWorkersChanged").mockImplementation(listener => {
+      const off = onChange(listener);
+      unsubscribe.mockImplementation(off);
+      return unsubscribe;
+    });
+    const { cwd, ctx, shutdown } = await startRegisteredSession();
+    const cwdRead = vi.fn(() => { throw new Error("This extension ctx is stale after session replacement or reload."); });
+    Object.defineProperty(ctx, "cwd", { get: cwdRead });
+    ctx.ui.setStatus.mockClear();
+
+    expect(() => live.updateLiveWorker(cwd, "task-1", workerInfo())).not.toThrow();
+    expect(cwdRead).toHaveBeenCalledTimes(1);
+    live.updateLiveWorker(cwd, "task-1", workerInfo(1));
+    vi.advanceTimersByTime(30_000);
+    expect(cwdRead).toHaveBeenCalledTimes(1);
+
+    await shutdown();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    live.removeLiveWorker(cwd, "task-1");
+    expect(cwdRead).toHaveBeenCalledTimes(1);
+    expect(ctx.ui.setStatus).not.toHaveBeenCalled();
   });
 
   it("renders a plain status line when the host UI has no theme", async () => {
