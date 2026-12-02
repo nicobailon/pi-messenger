@@ -30,7 +30,7 @@ import {
 } from "./utils/artifacts.ts";
 import { loadCrewConfig, getTruncationForRole, type CrewConfig } from "./utils/config.ts";
 import { removeLiveWorker, updateLiveWorker } from "./live-progress.ts";
-import { autonomousState, waitForConcurrencyChange } from "./state.ts";
+import { autonomousState, normalizeCwd, waitForConcurrencyChange } from "./state.ts";
 import { registerWorker, unregisterWorker, killAll } from "./registry.ts";
 import type { AgentTask, AgentResult } from "./types.ts";
 import { generateMemorableName } from "../lib.ts";
@@ -298,9 +298,11 @@ async function runAgent(
     let fullOutput = "";
     let terminalProviderError: string | null = null;
 
+    const canonicalCwd = task.taskId ? normalizeCwd(cwd) : undefined;
     function publishProgress(): void {
       if (!task.taskId) return;
       updateLiveWorker(cwd, task.taskId, {
+        canonicalCwd,
         taskId: task.taskId,
         agent: task.agent,
         name: workerName,

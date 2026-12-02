@@ -137,6 +137,28 @@ describe("crew agent event handling", () => {
     for (const fd of jsonlOpens) expect(() => fs.fstatSync(fd)).toThrow(/EBADF/);
   });
 
+  it("notifies the physical project on progress and removal of a worker launched via a symlink", async () => {
+    const alias = path.join(dirs.cwd, "project-alias");
+    fs.symlinkSync(dirs.cwd, alias, "dir");
+    const proc = createProcess();
+    spawnMock.mockReturnValue(proc);
+    const { spawnAgents } = await import("../../crew/agents.ts");
+    const { onLiveWorkersChanged } = await import("../../crew/live-progress.ts");
+    const notified = vi.fn();
+    const off = onLiveWorkersChanged(notified);
+    try {
+      const run = spawnAgents([{ agent: "crew-worker", task: "Implement task", taskId: "task-1" }], alias);
+      proc.stdout.emit("data", '{"type":"tool_execution_start","toolName":"bash"}\n');
+      proc.exitCode = 0;
+      proc.emit("close", 0);
+      await run;
+      const project = fs.realpathSync.native(dirs.cwd);
+      expect(notified.mock.calls).toEqual([[project], [project], [project]]);
+    } finally {
+      off();
+    }
+  });
+
   it("reports only visible progress changes while keeping elapsed time", async () => {
     const { createProgress, updateProgress } = await import("../../crew/utils/progress.ts");
     const progress = createProgress("crew-worker");

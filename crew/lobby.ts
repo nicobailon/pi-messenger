@@ -22,6 +22,7 @@ import {
   parseJsonlLine,
   updateProgress,
 } from "./utils/progress.ts";
+import { normalizeCwd } from "./state.ts";
 import { updateLiveWorker, removeLiveWorker } from "./live-progress.ts";
 import * as store from "./store.ts";
 import { logFeedEvent } from "../feed.ts";
@@ -138,11 +139,13 @@ export function spawnLobbyWorker(cwd: string, promptOverride?: string, sessionMo
   registerWorker(worker);
 
   const progress = createProgress("crew-worker");
+  const canonicalCwd = normalizeCwd(cwd);
   let publishedDisplayId: string;
 
   function publishProgress(displayId: string): void {
     publishedDisplayId = displayId;
     updateLiveWorker(cwd, displayId, {
+      canonicalCwd,
       taskId: displayId,
       agent: "crew-worker",
       name,

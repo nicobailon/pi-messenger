@@ -288,6 +288,68 @@ describe("status heartbeat", () => {
     }
   });
 
+  it.each(["planning", "autonomous"] as const)("ignores a pending %s overlay owned by another project", async kind => {
+    const { cwd, ctx, shutdown } = await startRegisteredSession(true);
+    const { updateLiveWorker } = await import("../crew/live-progress.ts");
+    const { startPlanningRun, startAutonomous } = await import("../crew/state.ts");
+    const crewStore = await import("../crew/store.ts");
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "pi-messenger-other-"));
+    tempCwds.push(other);
+
+    try {
+      updateLiveWorker(cwd, "task-1", workerInfo());
+      if (kind === "planning") startPlanningRun(other, 2);
+      else startAutonomous(other, 2);
+      const reads = vi.spyOn(crewStore, "getTasks");
+      const paths = vi.spyOn(fs.realpathSync, "native");
+      ctx.ui.setStatus.mockClear();
+      for (let i = 0; i < 1_000; i++) updateLiveWorker(cwd, "task-1", workerInfo(i));
+      expect(paths).not.toHaveBeenCalled();
+      expect(reads).not.toHaveBeenCalled();
+      expect(ctx.ui.setStatus).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(15_000); // Even a normal refresh must leave the other project's pending alone.
+      expect(ctx.ui.custom).not.toHaveBeenCalled();
+    } finally {
+      await shutdown();
+    }
+  });
+
+  it("keeps a rejected planning overlay pending through foreign updates until its own worker changes", async () => {
+    const { cwd, ctx, shutdown } = await startRegisteredSession();
+    const { updateLiveWorker, removeLiveWorker } = await import("../crew/live-progress.ts");
+    const { getPlanningOverlayPending, startPlanningRun } = await import("../crew/state.ts");
+    const crewStore = await import("../crew/store.ts");
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "pi-messenger-other-"));
+    const alias = path.join(other, "alias");
+    fs.symlinkSync(cwd, alias, "dir");
+    tempCwds.push(other);
+
+    try {
+      ctx.ui.custom.mockRejectedValueOnce(new Error("unavailable"));
+      startPlanningRun(alias, 2);
+      updateLiveWorker(cwd, "task-1", workerInfo());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
+      expect(getPlanningOverlayPending(alias)).not.toBeNull();
+
+      const reads = vi.spyOn(crewStore, "getTasks");
+      const paths = vi.spyOn(fs.realpathSync, "native");
+      ctx.ui.setStatus.mockClear();
+      for (let i = 0; i < 1_000; i++) updateLiveWorker(other, "task-1", workerInfo(i));
+      removeLiveWorker(other, "task-1");
+      expect(paths).not.toHaveBeenCalled();
+      expect(reads).not.toHaveBeenCalled();
+      expect(ctx.ui.setStatus).not.toHaveBeenCalled();
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
+      // A continuation may publish through another spelling of the same project path.
+      updateLiveWorker(alias, "task-1", { ...workerInfo(1), canonicalCwd: fs.realpathSync.native(alias) });
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      await shutdown();
+    }
+  });
+
   it("stops reading a stale cwd from live updates and unsubscribes on shutdown", async () => {
     const live = await import("../crew/live-progress.ts");
     const onChange = live.onLiveWorkersChanged;

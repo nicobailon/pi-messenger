@@ -2,6 +2,8 @@ import type { AgentProgress } from "./utils/progress.ts";
 
 export interface LiveWorkerInfo {
   cwd: string;
+  /** Physical project directory captured at launch; the live table keeps its original cwd keys. */
+  canonicalCwd?: string;
   taskId: string;
   agent: string;
   name: string;
@@ -10,7 +12,7 @@ export interface LiveWorkerInfo {
 }
 
 const liveWorkers = new Map<string, LiveWorkerInfo>();
-const listeners = new Set<() => void>();
+const listeners = new Set<(cwd: string) => void>();
 
 function getWorkerKey(cwd: string, taskId: string): string {
   return `${cwd}::${taskId}`;
@@ -21,12 +23,14 @@ export function updateLiveWorker(cwd: string, taskId: string, info: Omit<LiveWor
     ...info,
     cwd,
   });
-  notifyListeners();
+  notifyListeners(info.canonicalCwd ?? cwd);
 }
 
 export function removeLiveWorker(cwd: string, taskId: string): void {
-  liveWorkers.delete(getWorkerKey(cwd, taskId));
-  notifyListeners();
+  const key = getWorkerKey(cwd, taskId);
+  const project = liveWorkers.get(key)?.canonicalCwd ?? cwd;
+  liveWorkers.delete(key);
+  notifyListeners(project);
 }
 
 export function getLiveWorkers(cwd?: string): ReadonlyMap<string, LiveWorkerInfo> {
@@ -48,11 +52,11 @@ export function hasLiveWorkers(cwd?: string): boolean {
   return false;
 }
 
-export function onLiveWorkersChanged(fn: () => void): () => void {
+export function onLiveWorkersChanged(fn: (cwd: string) => void): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
 }
 
-function notifyListeners(): void {
-  for (const fn of listeners) fn();
+function notifyListeners(cwd: string): void {
+  for (const fn of listeners) fn(cwd);
 }
