@@ -259,6 +259,35 @@ describe("status heartbeat", () => {
     }
   });
 
+  it("retries a rejected planning overlay on the next same-count live update without repeated status work after close", async () => {
+    const { cwd, ctx, shutdown } = await startRegisteredSession();
+    const { updateLiveWorker, removeLiveWorker } = await import("../crew/live-progress.ts");
+    const { getPlanningOverlayPending, startPlanningRun } = await import("../crew/state.ts");
+
+    try {
+      ctx.ui.custom.mockRejectedValueOnce(new Error("overlay unavailable"));
+      startPlanningRun(cwd, 2);
+      updateLiveWorker(cwd, "task-1", workerInfo());
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(0); // Let the rejection re-queue the overlay without a heartbeat.
+      expect(getPlanningOverlayPending(cwd)).not.toBeNull();
+
+      updateLiveWorker(cwd, "task-1", workerInfo(1));
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(0); // Let the successful overlay close while planning is still active.
+
+      ctx.ui.setStatus.mockClear();
+      const realpaths = vi.spyOn(fs.realpathSync, "native");
+      for (let i = 0; i < 1_000; i++) updateLiveWorker(cwd, "task-1", workerInfo(i + 2));
+      expect(ctx.ui.custom).toHaveBeenCalledTimes(2);
+      expect(ctx.ui.setStatus).not.toHaveBeenCalled();
+      expect(realpaths.mock.calls.length).toBe(0);
+    } finally {
+      removeLiveWorker(cwd, "task-1");
+      await shutdown();
+    }
+  });
+
   it("stops reading a stale cwd from live updates and unsubscribes on shutdown", async () => {
     const live = await import("../crew/live-progress.ts");
     const onChange = live.onLiveWorkersChanged;

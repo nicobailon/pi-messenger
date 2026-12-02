@@ -82,12 +82,12 @@ export function markPlanningOverlayPending(cwd: string): void {
 }
 
 export function getPlanningOverlayPending(cwd: string): { runId: string; cwd: string } | null {
-  if (!isPlanningForCwd(cwd)) return null;
   const runId = planningState.runId;
   const planningCwd = planningState.cwd;
   if (!runId || !planningCwd) return null;
   if (planningOverlayRuntime.pendingRunId !== runId) return null;
   if (planningOverlayRuntime.pendingCwd !== planningCwd) return null;
+  if (!isPlanningForCwd(cwd)) return null;
   return { runId, cwd: planningCwd };
 }
 

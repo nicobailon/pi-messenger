@@ -376,7 +376,9 @@ export default function piMessengerExtension(pi: ExtensionAPI) {
       if (!ctx.hasUI || !state.registered) return;
       const cwd = ctx.cwd;
       const workerCount = getLiveWorkers(cwd).size;
-      const overlayPending = hasPendingAutonomousOverlay() && !overlayTui && !overlayOpening;
+      const overlayPending = !overlayTui && !overlayOpening && (
+        hasPendingAutonomousOverlay() || (config.autoOverlayPlanning && getPlanningOverlayPending(cwd) !== null)
+      );
       // Tool and token progress affects the overlay, not the status line.
       if (overlayPending || lastStatusWorkers?.cwd !== cwd || lastStatusWorkers.count !== workerCount) {
         updateStatus(ctx);
