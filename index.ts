@@ -66,6 +66,7 @@ import {
   isPlanningForCwd,
   isPlanningStalled,
   markPlanningOverlayPending,
+  normalizeCwd,
   planningState,
   restoreAutonomousState,
   restorePlanningState,
@@ -289,12 +290,11 @@ export default function piMessengerExtension(pi: ExtensionAPI) {
         : "";
 
       // Add crew status if autonomous mode is active
+      const workerCount = getLiveWorkers(planningCwd).size;
       let crewStr = "";
       if (autonomousState.active) {
-        const cwd = ctx.cwd;
-        const plan = crewStore.getPlan(cwd);
+        const plan = crewStore.getPlan(planningCwd);
         if (plan) {
-          const workerCount = getLiveWorkers(cwd).size;
           crewStr = theme.fg("accent", ` ⚡${plan.completed_count}/${plan.task_count}`);
           if (workerCount > 0) {
             crewStr += theme.fg("dim", ` 🔨${workerCount}`);
@@ -303,16 +303,22 @@ export default function piMessengerExtension(pi: ExtensionAPI) {
       }
 
       ctx.ui.setStatus("messenger", `msg: ${nameStr}${countStr}${unreadStr}${planningStr}${activityStr}${crewStr}`);
+      statusWorkersFor(planningCwd).count = workerCount;
 
       maybeAutoOpenCrewOverlay(ctx);
     } catch (error) {
-      if (!(error instanceof Error) || !error.message.includes("extension ctx is stale")) {
-        throw error;
-      }
-
-      latestCtx = null;
-      stopStatusHeartbeat();
+      handleStatusError(error);
     }
+  }
+
+  function handleStatusError(error: unknown): void {
+    if (!(error instanceof Error) || !error.message.includes("extension ctx is stale")) {
+      throw error;
+    }
+
+    latestCtx = null;
+    lastStatusWorkers = undefined;
+    stopStatusHeartbeat();
   }
 
   function clearAllUnreadCounts(): void {
@@ -323,6 +329,8 @@ export default function piMessengerExtension(pi: ExtensionAPI) {
 
   const STATUS_HEARTBEAT_MS = 15_000;
   let latestCtx: ExtensionContext | null = null;
+  let lastStatusWorkers: { cwd: string; canonicalCwd: string; count?: number } | undefined;
+  let unsubscribeLiveWorkers: (() => void) | undefined;
   let statusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   const AUTONOMOUS_CONTINUE_REPEAT_LIMIT = 3;
   let autonomousContinueSignature: string | null = null;
@@ -358,12 +366,40 @@ export default function piMessengerExtension(pi: ExtensionAPI) {
 
   function captureStatusContext(ctx: ExtensionContext): void {
     latestCtx = ctx;
+    unsubscribeLiveWorkers ??= onLiveWorkersChanged(refreshStatusForLiveWorkers);
     startStatusHeartbeat();
   }
 
-  onLiveWorkersChanged(() => {
-    if (latestCtx) updateStatus(latestCtx);
-  });
+  function statusWorkersFor(cwd: string) {
+    if (lastStatusWorkers?.cwd !== cwd) {
+      lastStatusWorkers = { cwd, canonicalCwd: normalizeCwd(cwd) };
+    }
+    return lastStatusWorkers;
+  }
+
+  function refreshStatusForLiveWorkers(changedCwd: string): void {
+    const ctx = latestCtx;
+    if (!ctx) return;
+    try {
+      if (!ctx.hasUI || !state.registered) return;
+      const cwd = ctx.cwd;
+      const last = statusWorkersFor(cwd);
+      const { canonicalCwd } = last;
+      // Built-in workers publish their physical project directory; raw cwd publishers still work.
+      if (changedCwd !== cwd && changedCwd !== canonicalCwd) return;
+      const workerCount = getLiveWorkers(cwd).size;
+      const overlayPending = !overlayTui && !overlayOpening && (
+        (hasPendingAutonomousOverlay() && autonomousState.cwd === canonicalCwd)
+        || (config.autoOverlayPlanning && planningState.cwd === canonicalCwd && getPlanningOverlayPending(cwd) !== null)
+      );
+      // Tool and token progress affects the overlay, not the status line.
+      if (overlayPending || last.count !== workerCount) {
+        updateStatus(ctx);
+      }
+    } catch (error) {
+      handleStatusError(error);
+    }
+  }
 
   // ===========================================================================
   // Registration Context
@@ -881,16 +917,17 @@ Usage (action-based API - preferred):
     }
   }
 
+  function hasPendingAutonomousOverlay(): boolean {
+    return config.autoOverlay && autonomousState.active && autonomousState.autoOverlayPending;
+  }
+
   function maybeAutoOpenCrewOverlay(ctx: ExtensionContext): void {
     const cwd = ctx.cwd;
     if (config.autoOverlayPlanning) {
       markPlanningOverlayPending(cwd);
     }
 
-    const autonomousPending =
-      config.autoOverlay &&
-      autonomousState.active &&
-      autonomousState.autoOverlayPending;
+    const autonomousPending = hasPendingAutonomousOverlay() && isAutonomousForCwd(cwd);
 
     const planningPending =
       config.autoOverlayPlanning ? getPlanningOverlayPending(cwd) : null;
@@ -1143,6 +1180,9 @@ Usage (action-based API - preferred):
 
   pi.on("session_shutdown", async () => {
     latestCtx = null;
+    lastStatusWorkers = undefined;
+    unsubscribeLiveWorkers?.();
+    unsubscribeLiveWorkers = undefined;
     // Use the cwd captured at session_start: some hosts deliver session_shutdown
     // with a ctx that is already stale, and any ctx read would skip this cleanup.
     const cwd = state.cwd;

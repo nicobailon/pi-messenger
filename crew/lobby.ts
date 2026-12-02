@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { generateMemorableName } from "../lib.ts";
@@ -21,6 +22,7 @@ import {
   parseJsonlLine,
   updateProgress,
 } from "./utils/progress.ts";
+import { normalizeCwd } from "./state.ts";
 import { updateLiveWorker, removeLiveWorker } from "./live-progress.ts";
 import * as store from "./store.ts";
 import { logFeedEvent } from "../feed.ts";
@@ -137,33 +139,45 @@ export function spawnLobbyWorker(cwd: string, promptOverride?: string, sessionMo
   registerWorker(worker);
 
   const progress = createProgress("crew-worker");
+  const canonicalCwd = normalizeCwd(cwd);
+  let publishedDisplayId: string;
 
+  function publishProgress(displayId: string): void {
+    publishedDisplayId = displayId;
+    updateLiveWorker(cwd, displayId, {
+      canonicalCwd,
+      taskId: displayId,
+      agent: "crew-worker",
+      name,
+      progress: { ...progress, recentTools: progress.recentTools.map(t => ({ ...t })) },
+      startedAt: worker.startedAt,
+    });
+  }
+
+  const decoder = new StringDecoder("utf8");
   let jsonlBuffer = "";
-  proc.stdout?.on("data", (data) => {
+  proc.stdout?.on("data", (data: Buffer | string) => {
     try {
-      jsonlBuffer += data.toString();
+      jsonlBuffer += typeof data === "string" ? data : decoder.write(data);
       const lines = jsonlBuffer.split("\n");
       jsonlBuffer = lines.pop() ?? "";
+      let progressChanged = false;
       for (const line of lines) {
         const event = parseJsonlLine(line);
-        if (event) {
-          updateProgress(progress, event, worker.startedAt);
-          const displayId = worker.assignedTaskId ?? taskId;
-          updateLiveWorker(cwd, displayId, {
-            taskId: displayId,
-            agent: "crew-worker",
-            name,
-            progress: { ...progress, recentTools: progress.recentTools.map(t => ({ ...t })) },
-            startedAt: worker.startedAt,
-          });
-          if (!worker.assignedTaskId) {
-            const currentConfig = loadCrewConfig(crewDir);
-            const budget = LOBBY_TOKEN_BUDGETS[currentConfig.coordination ?? "chatty"] ?? LOBBY_TOKEN_BUDGETS.chatty;
-            if (progress.tokens > budget) {
-              proc.kill("SIGTERM");
-            }
+        if (!event) continue;
+
+        if (updateProgress(progress, event, worker.startedAt)) progressChanged = true;
+        if (event.type === "message_end" && !worker.assignedTaskId) {
+          const currentConfig = loadCrewConfig(crewDir);
+          const budget = LOBBY_TOKEN_BUDGETS[currentConfig.coordination ?? "chatty"] ?? LOBBY_TOKEN_BUDGETS.chatty;
+          if (progress.tokens > budget) {
+            proc.kill("SIGTERM");
           }
         }
+      }
+      const displayId = worker.assignedTaskId ?? taskId;
+      if (progressChanged || publishedDisplayId !== displayId) {
+        publishProgress(displayId);
       }
     } catch {}
   });
@@ -201,13 +215,7 @@ export function spawnLobbyWorker(cwd: string, promptOverride?: string, sessionMo
     }
   });
 
-  updateLiveWorker(cwd, taskId, {
-    taskId,
-    agent: "crew-worker",
-    name,
-    progress: { ...progress, recentTools: [] },
-    startedAt: worker.startedAt,
-  });
+  publishProgress(taskId);
 
   return worker;
 }
