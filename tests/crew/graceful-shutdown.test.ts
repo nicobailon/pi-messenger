@@ -46,7 +46,7 @@ describe("crew/graceful shutdown", () => {
     await expect(slow).resolves.toBe(false);
   });
 
-  it("abort signal writes shutdown inbox message and marks wasGracefullyShutdown", async () => {
+  it.each([false, true])("graceful abort with a reclaimed worker name = %s", async (reclaimed) => {
     vi.resetModules();
 
     const spawnMock = vi.fn(() => {
@@ -58,7 +58,7 @@ describe("crew/graceful shutdown", () => {
         exitCode: number | null;
         kill: (signal?: NodeJS.Signals) => boolean;
       };
-      proc.pid = 4242;
+      proc.pid = 2_147_483_647;
       proc.stdout = new EventEmitter();
       proc.stderr = new EventEmitter();
       proc.killed = false;
@@ -68,6 +68,7 @@ describe("crew/graceful shutdown", () => {
         proc.exitCode = signal === "SIGKILL" ? 137 : 143;
         queueMicrotask(() => {
           proc.emit("exit", proc.exitCode);
+          if (reclaimed) fs.writeFileSync(registrationPath, replacement);
           proc.emit("close", proc.exitCode);
         });
         return true;
@@ -90,10 +91,9 @@ describe("crew/graceful shutdown", () => {
     const messengerDirs = createDirs(dirs.cwd);
     const workerName = "worker-test";
     fs.mkdirSync(path.join(messengerDirs.inbox, workerName), { recursive: true });
-    fs.writeFileSync(path.join(messengerDirs.registry, `${workerName}.json`), JSON.stringify({
-      name: workerName,
-      pid: 4242,
-    }, null, 2));
+    const registrationPath = path.join(messengerDirs.registry, `${workerName}.json`);
+    const replacement = JSON.stringify({ name: workerName, pid: process.pid });
+    fs.writeFileSync(registrationPath, JSON.stringify({ name: workerName, pid: 2_147_483_647 }));
 
     const controller = new AbortController();
     const resultPromise = spawnAgents([{
@@ -123,7 +123,11 @@ describe("crew/graceful shutdown", () => {
     expect(shutdownPayload.text).toContain("SHUTDOWN REQUESTED");
     expect(shutdownPayload.from).toBe("crew-orchestrator");
 
-    expect(fs.existsSync(path.join(messengerDirs.registry, `${workerName}.json`))).toBe(false);
+    if (reclaimed) {
+      expect(fs.readFileSync(registrationPath, "utf-8")).toBe(replacement);
+    } else {
+      expect(fs.existsSync(registrationPath)).toBe(false);
+    }
   });
 
   it("result processing uses taskId and graceful shutdown branches correctly", async () => {

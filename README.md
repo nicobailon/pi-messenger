@@ -50,6 +50,10 @@ pi_messenger({ action: "release" })
 pi_messenger({ action: "leave" })
 ```
 
+To choose your name when joining, use `pi_messenger({ action: "join", name: "Reviewer" })`.
+An invalid or already claimed name is rejected rather than replaced with a generated name.
+If you're already joined, use `rename` to change your current name.
+
 For multi-agent task orchestration from a PRD:
 
 ```typescript
@@ -306,7 +310,7 @@ Agent definitions live in `crew/agents/` within the extension. To customize one 
 
 | Action | Description |
 |--------|-------------|
-| `join` | Join the agent mesh |
+| `join` | Join the agent mesh, optionally with an exact `name` |
 | `leave` | Leave the mesh for the current session |
 | `list` | List agents with presence info |
 | `status` | Show your status or crew progress |
@@ -413,6 +417,8 @@ Incoming messages wake the receiving agent via `pi.sendMessage()` with `triggerT
 Crew workers are spawned as `pi --mode json` subprocesses with the agent's system prompt, model, and tool restrictions from their `.md` definitions. Progress is tracked via JSONL streaming — the overlay subscribes to a live progress store that shows each worker's current tool, call count, and token usage in real time. Aborting a work run triggers graceful shutdown: each worker receives an inbox message asking it to stop, followed by a grace period before SIGTERM. The planner and reviewer work the same way — just pi instances with different agent configs.
 
 All coordination is file-based, no daemon required. Shared state (registry, inboxes, swarm claims/completions) lives in `~/.pi/agent/messenger/`. Activity feed and crew data are project-scoped under `.pi/messenger/` inside your project, so Crew logs live at `<project>/.pi/messenger/crew/` and the shared activity feed lives at `<project>/.pi/messenger/feed.jsonl`. Dead agents are detected via PID checks and cleaned up automatically.
+
+Registration JSON is replaced atomically on the local filesystem. Name claims and stale cleanup share an OS-backed lock in `registry.lock` (a sibling of the `registry/` directory); leave that file in place while agents are running.
 
 ## Credits
 

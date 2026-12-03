@@ -161,6 +161,55 @@ async function withSwarmLock<T>(baseDir: string, fn: () => T): Promise<T> {
 // Registry Operations
 // =============================================================================
 
+// Use SQLite's OS-backed write lock as a mutex; registration data stays in JSON.
+// Keep the lock file in place so all callers share the same file. The OS
+// releases the lock if a process dies, including during stale-file replacement.
+function withRegistryLock<T>(registry: string, fn: () => T, timeout = 1000): T {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const lock = new DatabaseSync(`${fs.realpathSync(registry)}.lock`);
+  try {
+    lock.exec(`PRAGMA busy_timeout = ${timeout}; BEGIN IMMEDIATE`);
+    return fn();
+  } finally {
+    lock.close();
+  }
+}
+
+function readRegistration(path: string): AgentRegistration | undefined {
+  try {
+    const reg: AgentRegistration = JSON.parse(fs.readFileSync(path, "utf-8"));
+    if (Number.isInteger(reg?.pid) && reg.pid > 0) return reg;
+  } catch (err) {
+    if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return undefined;
+}
+
+function publishRegistration(path: string, registration: AgentRegistration): void {
+  // The caller either holds the claim lock or already owns this name. A staged
+  // write keeps readers from mistaking an in-progress update for a stale file.
+  const staged = `${path}.tmp`;
+  try {
+    fs.writeFileSync(staged, JSON.stringify(registration, null, 2));
+    fs.renameSync(staged, path);
+  } catch (err) {
+    try { fs.unlinkSync(staged); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
+export function removeDeadRegistration(registry: string, name: string, pid: number): void {
+  const path = join(registry, `${name}.json`);
+  try {
+    withRegistryLock(registry, () => {
+      // A different process may have reclaimed the name since we read it.
+      if (readRegistration(path)?.pid === pid && !isProcessAlive(pid)) fs.unlinkSync(path);
+    }, 0);
+  } catch {
+    // Cleanup is best effort; the next claim can replace a stale registration.
+  }
+}
+
 export function getRegistrationPath(state: MessengerState, dirs: Dirs): string {
   return join(dirs.registry, `${state.agentName}.json`);
 }
@@ -216,11 +265,7 @@ export function getActiveAgents(state: MessengerState, dirs: Dirs): AgentRegistr
       const reg: AgentRegistration = JSON.parse(content);
 
       if (!isProcessAlive(reg.pid)) {
-        try {
-          fs.unlinkSync(join(dirs.registry, file));
-        } catch {
-          // Ignore cleanup errors
-        }
+        removeDeadRegistration(dirs.registry, file.slice(0, -5), reg.pid);
         continue;
       }
 
@@ -254,167 +299,95 @@ export function getActiveAgents(state: MessengerState, dirs: Dirs): AgentRegistr
 }
 
 export function findAvailableName(baseName: string, dirs: Dirs): string | null {
-  const basePath = join(dirs.registry, `${baseName}.json`);
-  if (!fs.existsSync(basePath)) return baseName;
-
-  try {
-    const existing: AgentRegistration = JSON.parse(fs.readFileSync(basePath, "utf-8"));
-    if (!isProcessAlive(existing.pid) || existing.pid === process.pid) {
-      return baseName;
-    }
-  } catch {
-    return baseName;
-  }
-
-  for (let i = 2; i <= 99; i++) {
-    const altName = `${baseName}${i}`;
-    const altPath = join(dirs.registry, `${altName}.json`);
-
-    if (!fs.existsSync(altPath)) return altName;
-
-    try {
-      const altReg: AgentRegistration = JSON.parse(fs.readFileSync(altPath, "utf-8"));
-      if (!isProcessAlive(altReg.pid)) return altName;
-    } catch {
-      return altName;
+  for (let i = 1; i <= 99; i++) {
+    const name = i === 1 ? baseName : `${baseName}${i}`;
+    const existing = readRegistration(join(dirs.registry, `${name}.json`));
+    if (!existing || (i === 1 && existing.pid === process.pid) || !isProcessAlive(existing.pid)) {
+      return name;
     }
   }
-
   return null;
 }
 
 export function register(state: MessengerState, dirs: Dirs, ctx: ExtensionContext, nameTheme?: NameThemeConfig): boolean {
-  if (state.registered) return true;
+  return registerWithResult(state, dirs, ctx, nameTheme).success;
+}
 
-  ensureDirSync(dirs.registry);
+type RegistrationResult =
+  | { success: true }
+  | { success: false; error: "invalid_name" | "name_taken" | "registration_failed" };
 
-  if (!state.agentName) {
-    state.agentName = generateMemorableName(nameTheme);
+export function registerWithResult(
+  state: MessengerState,
+  dirs: Dirs,
+  ctx: ExtensionContext,
+  nameTheme?: NameThemeConfig,
+  requestedName?: string
+): RegistrationResult {
+  if (state.registered) return { success: true };
+
+  const baseName = requestedName ?? (state.agentName || generateMemorableName(nameTheme));
+  const isExplicitName = requestedName !== undefined || !!process.env.PI_AGENT_NAME;
+  if (isExplicitName && !isValidAgentName(baseName)) {
+    if (ctx.hasUI) {
+      ctx.ui.notify(`Invalid agent name "${baseName}" - use only letters, numbers, underscore, hyphen`, "error");
+    }
+    return { success: false, error: "invalid_name" };
   }
 
-  const isExplicitName = !!process.env.PI_AGENT_NAME;
-  const maxAttempts = isExplicitName ? 1 : 3;
+  const cwd = normalizeCwd(ctx.cwd);
+  const gitBranch = getGitBranch(cwd);
+  const now = new Date().toISOString();
+  const registration: AgentRegistration = {
+    name: baseName,
+    pid: process.pid,
+    sessionId: ctx.sessionManager.getSessionId(),
+    cwd,
+    model: ctx.model?.id ?? "unknown",
+    startedAt: now,
+    gitBranch,
+    spec: state.spec,
+    isHuman: state.isHuman,
+    session: { ...state.session },
+    activity: { lastActivityAt: now },
+  };
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    // Validate and find available name
-    if (isExplicitName) {
-      if (!isValidAgentName(state.agentName)) {
-        if (ctx.hasUI) {
-          ctx.ui.notify(`Invalid agent name "${state.agentName}" - use only letters, numbers, underscore, hyphen`, "error");
-        }
-        return false;
-      }
-      const regPath = join(dirs.registry, `${state.agentName}.json`);
-      if (fs.existsSync(regPath)) {
-        try {
-          const existing: AgentRegistration = JSON.parse(fs.readFileSync(regPath, "utf-8"));
-          if (isProcessAlive(existing.pid) && existing.pid !== process.pid) {
-            if (ctx.hasUI) {
-              ctx.ui.notify(`Agent name "${state.agentName}" already in use (PID ${existing.pid})`, "error");
-            }
-            return false;
-          }
-        } catch {
-          // Malformed, proceed to overwrite
-        }
-      }
-    } else {
-      const availableName = findAvailableName(state.agentName, dirs);
-      if (!availableName) {
-        if (ctx.hasUI) {
-          ctx.ui.notify("Could not find available agent name after 99 attempts", "error");
-        }
-        return false;
-      }
-      state.agentName = availableName;
+  let occupiedBy: number | undefined;
+  try {
+    ensureDirSync(dirs.registry);
+    occupiedBy = withRegistryLock(dirs.registry, () => {
+      const name = isExplicitName ? baseName : findAvailableName(baseName, dirs);
+      if (!name) throw new Error("Could not find available agent name after 99 attempts");
+      const path = join(dirs.registry, `${name}.json`);
+      const existing = readRegistration(path);
+      if (existing && existing.pid !== process.pid && isProcessAlive(existing.pid)) return existing.pid;
+
+      ensureDirSync(join(dirs.inbox, name));
+      registration.name = name;
+      publishRegistration(path, registration);
+      return undefined;
+    });
+  } catch (err) {
+    if (ctx.hasUI) {
+      const msg = err instanceof Error ? err.message : "unknown error";
+      ctx.ui.notify(`Failed to register: ${msg}`, "error");
     }
-
-    const regPath = getRegistrationPath(state, dirs);
-    if (fs.existsSync(regPath)) {
-      try {
-        fs.unlinkSync(regPath);
-      } catch {
-        // Ignore
-      }
-    }
-
-    ensureDirSync(getMyInbox(state, dirs));
-
-    const cwd = normalizeCwd(ctx.cwd);
-    const gitBranch = getGitBranch(cwd);
-    const now = new Date().toISOString();
-    const registration: AgentRegistration = {
-      name: state.agentName,
-      pid: process.pid,
-      sessionId: ctx.sessionManager.getSessionId(),
-      cwd,
-      model: ctx.model?.id ?? "unknown",
-      startedAt: now,
-      gitBranch,
-      spec: state.spec,
-      isHuman: state.isHuman,
-      session: { ...state.session },
-      activity: { lastActivityAt: now },
-    };
-
-    try {
-      fs.writeFileSync(regPath, JSON.stringify(registration, null, 2));
-    } catch (err) {
-      if (ctx.hasUI) {
-        const msg = err instanceof Error ? err.message : "unknown error";
-        ctx.ui.notify(`Failed to register: ${msg}`, "error");
-      }
-      return false;
-    }
-
-    let verified = false;
-    let verifyError = false;
-    try {
-      const written: AgentRegistration = JSON.parse(fs.readFileSync(regPath, "utf-8"));
-      verified = written.pid === process.pid;
-    } catch {
-      verifyError = true;
-    }
-
-    if (verified) {
-      state.registered = true;
-      state.model = ctx.model?.id ?? "unknown";
-      state.cwd = cwd;
-      state.gitBranch = gitBranch;
-      state.activity.lastActivityAt = now;
-      invalidateAgentsCache();
-      return true;
-    }
-
-    // Verification failed - clean up our write attempt if file still contains our data
-    // (handles I/O error case where we wrote successfully but couldn't read back)
-    if (verifyError) {
-      try {
-        const checkContent = fs.readFileSync(regPath, "utf-8");
-        const checkReg: AgentRegistration = JSON.parse(checkContent);
-        if (checkReg.pid === process.pid) {
-          fs.unlinkSync(regPath);
-        }
-      } catch {
-        // Best effort cleanup
-      }
-    }
-
-    // Another agent claimed this name - retry with fresh lookup (auto-generated only)
-    if (isExplicitName) {
-      if (ctx.hasUI) {
-        ctx.ui.notify(`Agent name "${state.agentName}" was claimed by another agent`, "error");
-      }
-      return false;
-    }
-    invalidateAgentsCache();
+    return { success: false, error: "registration_failed" };
   }
 
-  // Exhausted retries
-  if (ctx.hasUI) {
-    ctx.ui.notify("Failed to register after multiple attempts due to name conflicts", "error");
+  if (occupiedBy !== undefined) {
+    if (ctx.hasUI) ctx.ui.notify(`Agent name "${baseName}" already in use (PID ${occupiedBy})`, "error");
+    return { success: false, error: "name_taken" };
   }
-  return false;
+
+  state.agentName = registration.name;
+  state.registered = true;
+  state.model = registration.model;
+  state.cwd = cwd;
+  state.gitBranch = gitBranch;
+  state.activity.lastActivityAt = now;
+  invalidateAgentsCache();
+  return { success: true };
 }
 
 export function updateRegistration(state: MessengerState, dirs: Dirs, ctx: ExtensionContext): void {
@@ -424,7 +397,8 @@ export function updateRegistration(state: MessengerState, dirs: Dirs, ctx: Exten
   if (!fs.existsSync(regPath)) return;
 
   try {
-    const reg: AgentRegistration = JSON.parse(fs.readFileSync(regPath, "utf-8"));
+    const reg = readRegistration(regPath);
+    if (reg?.pid !== process.pid) return;
     const currentModel = ctx.model?.id ?? reg.model;
     reg.model = currentModel;
     state.model = currentModel;
@@ -438,7 +412,7 @@ export function updateRegistration(state: MessengerState, dirs: Dirs, ctx: Exten
     reg.session = { ...state.session };
     reg.activity = { ...state.activity };
     reg.statusMessage = state.statusMessage;
-    fs.writeFileSync(regPath, JSON.stringify(reg, null, 2));
+    publishRegistration(regPath, reg);
   } catch {
     // Ignore errors
   }
@@ -451,7 +425,8 @@ export function flushActivityToRegistry(state: MessengerState, dirs: Dirs, ctx: 
   if (!fs.existsSync(regPath)) return;
 
   try {
-    const reg: AgentRegistration = JSON.parse(fs.readFileSync(regPath, "utf-8"));
+    const reg = readRegistration(regPath);
+    if (reg?.pid !== process.pid) return;
     const currentModel = ctx.model?.id ?? reg.model;
     reg.model = currentModel;
     state.model = currentModel;
@@ -459,7 +434,7 @@ export function flushActivityToRegistry(state: MessengerState, dirs: Dirs, ctx: 
     reg.session = { ...state.session };
     reg.activity = { ...state.activity };
     reg.statusMessage = state.statusMessage;
-    fs.writeFileSync(regPath, JSON.stringify(reg, null, 2));
+    publishRegistration(regPath, reg);
   } catch {
     // Ignore errors
   }
@@ -505,22 +480,13 @@ export function renameAgent(
   }
 
   const newRegPath = join(dirs.registry, `${newName}.json`);
-  if (fs.existsSync(newRegPath)) {
-    try {
-      const existing: AgentRegistration = JSON.parse(fs.readFileSync(newRegPath, "utf-8"));
-      if (isProcessAlive(existing.pid) && existing.pid !== process.pid) {
-        return { success: false, error: "name_taken" };
-      }
-    } catch {
-      // Malformed file, we can overwrite
-    }
-  }
-
   const oldName = state.agentName;
   const oldRegPath = getRegistrationPath(state, dirs);
   const oldInbox = getMyInbox(state, dirs);
   const newInbox = join(dirs.inbox, newName);
 
+  // Drain the current inbox before making the new name visible, and keep
+  // delivery callbacks outside the registry lock.
   processAllPendingMessages(state, dirs, deliverFn);
 
   const cwd = normalizeCwd(ctx.cwd);
@@ -542,36 +508,32 @@ export function renameAgent(
     statusMessage: state.statusMessage,
   };
 
-  ensureDirSync(dirs.registry);
-  
   try {
-    fs.writeFileSync(join(dirs.registry, `${newName}.json`), JSON.stringify(registration, null, 2));
-  } catch (err) {
-    return { success: false, error: "invalid_name" as const };
-  }
+    ensureDirSync(dirs.registry);
+    const claimed = withRegistryLock(dirs.registry, () => {
+      const existing = readRegistration(newRegPath);
+      if (existing && existing.pid !== process.pid && isProcessAlive(existing.pid)) return false;
 
-  // Verify we own the new registration (guards against race condition)
-  let verified = false;
-  let verifyError = false;
-  try {
-    const written: AgentRegistration = JSON.parse(fs.readFileSync(newRegPath, "utf-8"));
-    verified = written.pid === process.pid;
-  } catch {
-    verifyError = true;
-  }
-
-  if (!verified) {
-    // Clean up our write attempt if file still contains our data (I/O error case)
-    if (verifyError) {
+      // Prepare the inbox while the name is still unavailable to senders and
+      // other claimants. Once published, every new message belongs to us.
+      ensureDirSync(newInbox);
       try {
-        const checkReg: AgentRegistration = JSON.parse(fs.readFileSync(newRegPath, "utf-8"));
-        if (checkReg.pid === process.pid) {
-          fs.unlinkSync(newRegPath);
+        for (const file of fs.readdirSync(newInbox)) {
+          if (!file.endsWith(".json")) continue;
+          try {
+            fs.unlinkSync(join(newInbox, file));
+          } catch {
+            // Best-effort cleanup of stale mail
+          }
         }
       } catch {
-        // Best effort cleanup
+        // Ignore unreadable stale inboxes
       }
-    }
+      publishRegistration(newRegPath, registration);
+      return true;
+    });
+    if (!claimed) return { success: false, error: "name_taken" };
+  } catch {
     return { success: false, error: "race_lost" };
   }
 
@@ -582,22 +544,6 @@ export function renameAgent(
   }
 
   state.agentName = newName;
-
-  if (fs.existsSync(newInbox)) {
-    try {
-      const staleFiles = fs.readdirSync(newInbox).filter(f => f.endsWith(".json"));
-      for (const file of staleFiles) {
-        try {
-          fs.unlinkSync(join(newInbox, file));
-        } catch {
-          // Ignore
-        }
-      }
-    } catch {
-      // Ignore
-    }
-  }
-  ensureDirSync(newInbox);
 
   try {
     fs.rmdirSync(oldInbox);
@@ -1124,11 +1070,7 @@ export function validateTargetAgent(to: string, dirs: Dirs): TargetValidation {
   try {
     const reg: AgentRegistration = JSON.parse(fs.readFileSync(targetReg, "utf-8"));
     if (!isProcessAlive(reg.pid)) {
-      try {
-        fs.unlinkSync(targetReg);
-      } catch {
-        // Ignore cleanup errors
-      }
+      removeDeadRegistration(dirs.registry, to, reg.pid);
       return { valid: false, error: "not_active" };
     }
   } catch {
