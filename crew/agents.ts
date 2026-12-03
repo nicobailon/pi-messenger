@@ -34,6 +34,7 @@ import { autonomousState, waitForConcurrencyChange } from "./state.ts";
 import { registerWorker, unregisterWorker, killAll } from "./registry.ts";
 import type { AgentTask, AgentResult } from "./types.ts";
 import { generateMemorableName } from "../lib.ts";
+import { removeDeadRegistration } from "../store.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -389,10 +390,8 @@ async function runAgent(
         } : undefined,
       });
 
-      if (gracefulShutdownRequested && discoveredWorkerName && options.messengerDirs?.registry) {
-        try {
-          fs.unlinkSync(path.join(options.messengerDirs.registry, `${discoveredWorkerName}.json`));
-        } catch {}
+      if (gracefulShutdownRequested && discoveredWorkerName && options.messengerDirs && proc.pid) {
+        removeDeadRegistration(options.messengerDirs.registry, discoveredWorkerName, proc.pid);
       }
     });
 

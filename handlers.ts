@@ -65,7 +65,8 @@ export function executeJoin(
   updateStatusFn: (ctx: ExtensionContext) => void,
   specPath?: string,
   nameTheme?: NameThemeConfig,
-  feedRetention?: number
+  feedRetention?: number,
+  name?: string
 ) {
   if (state.registered) {
     const agents = store.getActiveAgents(state, dirs);
@@ -75,10 +76,25 @@ export function executeJoin(
     );
   }
 
+  const wasHuman = state.isHuman;
   state.isHuman = ctx.hasUI;
   const cwd = ctx.cwd;
 
-  if (!store.register(state, dirs, ctx, nameTheme)) {
+  const registration = store.registerWithResult(state, dirs, ctx, nameTheme, name);
+  if (registration.success === false) {
+    state.isHuman = wasHuman;
+    if (name !== undefined && registration.error === "invalid_name") {
+      return result(
+        `Error: Invalid name "${name}" - use only letters, numbers, underscore, hyphen.`,
+        { mode: "join", error: "invalid_name" }
+      );
+    }
+    if (name !== undefined && registration.error === "name_taken") {
+      return result(
+        `Error: Name "${name}" is already in use by another agent.`,
+        { mode: "join", error: "name_taken" }
+      );
+    }
     return result(
       "Failed to join the agent mesh. Check logs for details.",
       { mode: "join", error: "registration_failed" }
