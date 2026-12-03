@@ -43,6 +43,10 @@
   "dependencies": {
     "typebox": "^1.1.24"
   },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.74.0",
+    "@earendil-works/pi-tui": "^0.74.0"
+  },
   "devDependencies": {
     "vitest": "^2.1.8"
   },

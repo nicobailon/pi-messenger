@@ -2,8 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { resolveModel, pushModelArgs, spawnAgents } from "../../crew/agents.js";
-import { createTempCrewDirs, type TempCrewDirs } from "../helpers/temp-dirs.js";
+import { resolveModel, pushModelArgs, spawnAgents } from "../../crew/agents.ts";
+import { createTempCrewDirs, type TempCrewDirs } from "../helpers/temp-dirs.ts";
 
 const spawnMock = vi.hoisted(() => vi.fn());
 

@@ -9,9 +9,9 @@
     "noEmit": true,
     "resolveJsonModule": true,
     "paths": {
-      "@mariozechner/pi-coding-agent": ["/opt/homebrew/lib/node_modules/@mariozechner/pi-coding-agent/dist/index.d.ts"],
-      "@mariozechner/pi-tui": ["/opt/homebrew/lib/node_modules/@mariozechner/pi-coding-agent/node_modules/@mariozechner/pi-tui/dist/index.d.ts"],
-      "typebox": ["/opt/homebrew/lib/node_modules/@mariozechner/pi-coding-agent/node_modules/typebox/build/index.d.mts"]
+      "@earendil-works/pi-coding-agent": ["/Users/nicobailon/Documents/development/pi-mono/packages/coding-agent/src/index.ts"],
+      "@earendil-works/pi-tui": ["/Users/nicobailon/Documents/development/pi-mono/packages/tui/src/index.ts"],
+      "typebox": ["/Users/nicobailon/Documents/development/pi-mono/node_modules/typebox/build/index.d.mts"]
     },
     "baseUrl": "."
   },

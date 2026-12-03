@@ -4,6 +4,8 @@
 
 ### Added
 - Added an optional Team layer with reusable profiles, project charter/memory, role-aware tasks, approval gates, worker context, and overlay signals.
+- Added `team.setup` for first-run Team setup with profile activation, starter charter creation, and next-step guidance.
+- Surfaced rejected approval-gated tasks separately with `task.revise` / `task.revise-tree` guidance.
 
 ### Fixed
 - Migrated extension tool schemas from `@sinclair/typebox` to `typebox` 1.x and updated the local test/tsconfig references to the new package entry.
